@@ -47,6 +47,8 @@ Environment:
   NEURIPLO_INFER_BIN  path to the neuriplo-infer binary (default: PATH lookup)
   NEURIPLO_MCP_TIMEOUT_S  default per-run timeout in seconds (default: 300)
   NEURIPLO_MCP_CAPABILITIES_TIMEOUT_S  capabilities timeout in seconds (default: 60)
+  NEURIPLO_MCP_MAX_RUN_DIRS  max sibling run dirs to keep per parent (default: 0 = retain all)
+  NEURIPLO_MCP_LOG_FILE  optional append-only JSONL invocation log path (default: unset = disabled)
 """
 
 from __future__ import annotations
@@ -59,10 +61,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
-ADAPTER_VERSION = "0.2.1"
+ADAPTER_VERSION = "0.3.0"
 SERVER_NAME = "neuriplo-mcp"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
@@ -76,6 +79,10 @@ LINGER_JOIN_S = 2.0  # post-exit grace before treating readers as stuck
 RUN_DIR_PREFIX = "neuriplo-mcp-"
 CAPABILITIES_MAX_BYTES = 1048576
 DEFAULT_CAPABILITIES_TIMEOUT_S = 60
+DEFAULT_MAX_RUN_DIRS = 0  # 0 = retain all (back-compat); >0 prunes oldest siblings
+# Sensitive pseudo-filesystems that must never supply source/weights/labels
+# or host run directories. Realpath is checked against these prefixes.
+BLOCKED_PATH_PREFIXES = ("/proc", "/sys", "/dev", "/run")
 
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
 
@@ -126,6 +133,80 @@ def capabilities_timeout():
     if value < 1 or value > MAX_TIMEOUT_S:
         return DEFAULT_CAPABILITIES_TIMEOUT_S
     return value
+
+
+def max_run_dirs():
+    try:
+        value = int(os.environ.get("NEURIPLO_MCP_MAX_RUN_DIRS",
+                                   str(DEFAULT_MAX_RUN_DIRS)))
+    except ValueError:
+        return DEFAULT_MAX_RUN_DIRS
+    if value < 0:
+        return DEFAULT_MAX_RUN_DIRS
+    return value
+
+
+def is_blocked_path(resolved):
+    return resolved == "/proc" or resolved.startswith(("/proc/", "/sys/", "/dev/", "/run/")) \
+        or resolved in ("/sys", "/dev", "/run")
+
+
+def check_fs_path(raw, flag, must_be_file):
+    """Resolve symlinks and deny sensitive prefixes before existence checks."""
+    resolved = os.path.realpath(os.path.abspath(raw))
+    if is_blocked_path(resolved):
+        return None, error_data(flag, "path is in a blocked system location: %s" % raw)
+    if must_be_file:
+        if not os.path.isfile(resolved):
+            return None, error_data(flag, "source does not exist or is not a file: %s" % raw)
+    else:
+        if not os.path.exists(resolved):
+            return None, error_data(flag, "weights path does not exist: %s" % raw)
+    return resolved, None
+
+
+def prune_old_runs(parent_dir, keep, current):
+    """Best-effort retention: keep newest `keep` sibling run dirs, never `current`."""
+    if not keep or keep < 1:
+        return
+    try:
+        parent = Path(parent_dir)
+        candidates = [p for p in parent.glob(RUN_DIR_PREFIX + "*")
+                      if p.is_dir() and str(p) != current]
+    except OSError:
+        return
+    try:
+        candidates.sort(key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return
+    excess = len(candidates) + 1 - keep
+    for stale in candidates[:max(0, excess)]:
+        try:
+            shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def append_invocation_log(tool, ok, exit_code, run_dir, latency_ms, error_flag=None):
+    """Append-only host-owned JSONL record; never raises into the request path."""
+    log_path = os.environ.get("NEURIPLO_MCP_LOG_FILE")
+    if not log_path:
+        return
+    try:
+        record = {"ts": time.time(), "tool": tool, "ok": bool(ok),
+                  "exit_code": exit_code, "run_dir": run_dir,
+                  "latency_ms": latency_ms, "pid": os.getpid()}
+        if error_flag:
+            record["error_flag"] = error_flag
+        parent = os.path.dirname(os.path.abspath(log_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        log("invocation log write failed: %s" % exc)
+    except Exception as exc:  # never break a tool call on observability
+        log("invocation log write failed: %s" % exc)
 
 
 def tail(text, limit=TAIL_CHARS):
@@ -252,18 +333,26 @@ def validate_run_args(args):
         return None, error_data(
             "--source", "MVP source must be a still image with one of these "
             "extensions: %s" % ", ".join(sorted(IMAGE_SUFFIXES)))
-    source = os.path.abspath(args["source"])
-    if not os.path.isfile(source):
-        return None, error_data("--source", "source does not exist or is not a file: %s" % args["source"])
-    weights = os.path.abspath(args["weights"])
-    if not os.path.exists(weights):
-        return None, error_data("--weights", "weights path does not exist: %s" % args["weights"])
+    source, err = check_fs_path(args["source"], "--source", must_be_file=True)
+    if err is not None:
+        return None, err
+    weights, err = check_fs_path(args["weights"], "--weights", must_be_file=False)
+    if err is not None:
+        return None, err
     if labels is not None:
-        labels = os.path.abspath(labels)
-        if not os.path.isfile(labels):
-            return None, error_data("--labels", "labels file does not exist: %s" % args["labels"])
-    if workdir is not None and not os.path.isdir(workdir):
-        return None, error_data("--workdir", "workdir does not exist: %s" % args["workdir"])
+        labels, err = check_fs_path(labels, "--labels", must_be_file=True)
+        if err is not None:
+            # Preserve the historical labels-specific message shape.
+            if "blocked system location" not in err["message"]:
+                err = error_data("--labels", "labels file does not exist: %s" % args["labels"])
+            return None, err
+    if workdir is not None:
+        resolved_workdir = os.path.realpath(os.path.abspath(workdir))
+        if is_blocked_path(resolved_workdir):
+            return None, error_data("--workdir", "path is in a blocked system location: %s" % workdir)
+        if not os.path.isdir(resolved_workdir):
+            return None, error_data("--workdir", "workdir does not exist: %s" % args["workdir"])
+        workdir = resolved_workdir
     return {
         "type": args["type"],
         "source": source,
@@ -487,6 +576,11 @@ def run_inference(validated, infer_bin):
         rundir = tempfile.mkdtemp(prefix=RUN_DIR_PREFIX, dir=validated["workdir"])
     except OSError as exc:
         return {"error": "could not create run directory: %s" % exc, "flag": "--workdir"}
+    try:
+        prune_old_runs(os.path.dirname(rundir) or tempfile.gettempdir(),
+                        max_run_dirs(), rundir)
+    except Exception as exc:  # retention is best-effort; never fail a run on it
+        log("run retention prune failed: %s" % exc)
     argv = build_argv(validated, infer_bin)
     try:
         return_code, timed_out, stdout, stderr = spawn_bounded(
@@ -589,10 +683,14 @@ def handle_request(message, infer_bin):
             if args != {}:
                 return error_response(request_id, -32602,
                                       "Invalid params: neuriplo_capabilities takes no arguments")
+            start = time.monotonic()
             document, err = run_capabilities(infer_bin)
+            latency_ms = (time.monotonic() - start) * 1000.0
             if err is not None:
+                append_invocation_log(name, False, None, None, latency_ms)
                 return {"jsonrpc": "2.0", "id": request_id,
                         "result": tool_text_result({"error": err}, is_error=True)}
+            append_invocation_log(name, True, 0, None, latency_ms)
             return {"jsonrpc": "2.0", "id": request_id,
                     "result": tool_text_result({"capabilities": document})}
         if name == "neuriplo_run":
@@ -601,11 +699,18 @@ def handle_request(message, infer_bin):
                 return error_response(
                     request_id, -32602,
                     "Invalid params: %s (%s)" % (err["message"], err["flag"]))
+            start = time.monotonic()
             outcome = run_inference(validated, infer_bin)
+            latency_ms = (time.monotonic() - start) * 1000.0
             if "error" in outcome and "exit_code" not in outcome:
+                append_invocation_log(name, False, None, outcome.get("run_dir"),
+                                      latency_ms, outcome.get("flag"))
                 return {"jsonrpc": "2.0", "id": request_id,
                         "result": tool_text_result(outcome, is_error=True)}
             failed = outcome.get("exit_code", 1) != 0 or "error" in outcome
+            append_invocation_log(name, not failed, outcome.get("exit_code"),
+                                  outcome.get("run_dir"), latency_ms,
+                                  outcome.get("flag"))
             return {"jsonrpc": "2.0", "id": request_id,
                     "result": tool_text_result(outcome, is_error=failed)}
         return error_response(request_id, -32602, "Invalid params: unknown tool '%s'" % name)

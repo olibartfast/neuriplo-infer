@@ -29,15 +29,31 @@ caller-given `workdir`), used as the child working directory, so the report
 and artifact paths in a response always belong to that run. Proven isolation
 is uniqueness-by-construction plus sequential request processing (calls are
 served one at a time in arrival order over stdio); overlapping execution was
-not exercised and is not claimed. The adapter never deletes run directories;
-copy out needed artifacts. Bounded capture proven is retained buffers capped
+not exercised and is not claimed. By default the adapter retains run directories;
+set `NEURIPLO_MCP_MAX_RUN_DIRS=N` to keep only the newest N siblings per parent
+(best-effort prune, current run is never pruned); copy out needed artifacts.
+Bounded capture proven is retained buffers capped
 by construction (`TAIL_BYTES` 256 KiB per stream on the run path via
 `TailBuffer`; `CAPABILITIES_MAX_BYTES` 1 MiB on the capabilities path with
 oversize rejected) with returned tails capped at `TAIL_CHARS` 4000 chars; no
 peak-allocation measurement was made. Paths given to `neuriplo_run` are
-resolved against the adapter process directory and frozen as absolute before
-spawning. The binary is selected once at server startup (`--infer-bin`,
+realpath-resolved (symlinks followed) and rejected when they land under
+`/proc`, `/sys`, `/dev`, or `/run`; otherwise resolved against the adapter
+process directory and frozen as absolute before spawning. The binary is selected
+once at server startup (`--infer-bin`,
 `NEURIPLO_INFER_BIN`, or `PATH`); there is no call-level override.
+
+Observability: set `NEURIPLO_MCP_LOG_FILE=/path/to/invocations.jsonl` to append
+one JSON record per `tools/call` (tool, ok, exit_code, run_dir, latency_ms).
+The log lives outside run dirs so the child cannot overwrite it; writes are
+best-effort and never fail a tool call.
+
+Contained deployment (recommended for shared hosts): run the adapter plus the
+pinned binary as a dedicated unprivileged UID in a container with read-only
+mounts for models/images except the output parent, no network egress for local
+MCP use, and a host-side rate limit (sequential serving already bounds
+concurrency to 1; bound retries per hour and keep `NEURIPLO_MCP_TIMEOUT_S`
+conservative).
 
 ## Protocol
 
@@ -61,6 +77,12 @@ NEURIPLO_INFER_BIN=/path/to/neuriplo-infer \
 
 # per-run timeout (seconds, default 300, max 3600)
 NEURIPLO_MCP_TIMEOUT_S=600 \
+NEURIPLO_INFER_BIN=/path/to/neuriplo-infer \
+  python3 scripts/mcp_neuriplo_adapter.py
+
+# retention + invocation log (opt-in, defaults retain-all and no log)
+NEURIPLO_MCP_MAX_RUN_DIRS=50 \
+NEURIPLO_MCP_LOG_FILE=/var/log/neuriplo-mcp/invocations.jsonl \
 NEURIPLO_INFER_BIN=/path/to/neuriplo-infer \
   python3 scripts/mcp_neuriplo_adapter.py
 ```

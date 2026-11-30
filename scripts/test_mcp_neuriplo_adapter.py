@@ -165,7 +165,7 @@ class StdioFramingTest(unittest.TestCase):
                                    "clientInfo": {"name": "test", "version": "0"}})
             self.assertEqual(response["result"]["protocolVersion"], "2025-11-25")
             self.assertEqual(response["result"]["serverInfo"]["name"], "neuriplo-mcp")
-            self.assertEqual(response["result"]["serverInfo"]["version"], "0.2.1")
+            self.assertEqual(response["result"]["serverInfo"]["version"], "0.3.0")
             server.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             response = stdio_call(server, "tools/list", {}, request_id="2")
             names = [tool["name"] for tool in response["result"]["tools"]]
@@ -787,7 +787,7 @@ class RunTest(unittest.TestCase):
 class PureValidationTest(unittest.TestCase):
     def test_no_new_dependency_imports(self):
         stdlib = {"json", "os", "shutil", "signal", "subprocess", "sys", "tempfile",
-                  "threading", "pathlib", "__future__"}
+                  "threading", "pathlib", "time", "__future__"}
         source = ADAPTER.read_text(encoding="utf-8")
         imported = set()
         for line in source.splitlines():
@@ -798,6 +798,124 @@ class PureValidationTest(unittest.TestCase):
             elif stripped.startswith("from "):
                 imported.add(stripped.split()[1].split(".")[0])
         self.assertLessEqual(imported, stdlib | {"annotations"})
+
+
+class HardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.fake = root / "fake-infer"
+        self.fake.write_text(FAKE_BIN)
+        self.fake.chmod(0o755)
+        self.marker = root / "marker"
+        self.env = {"NEURIPLO_INFER_BIN": str(self.fake),
+                    "NEURIPLO_MCP_TEST_MARKER": str(self.marker)}
+        self.dir_a = root / "assets"
+        self.dir_a.mkdir()
+        self.image = self.dir_a / "im age;$(touch).jpg"
+        self.image.write_bytes(b"\xff\xd8fake")
+        self.weights = self.dir_a / "model.onnx"
+        self.weights.write_bytes(b"fake-weights")
+        self.dir_b = root / "workroot"
+        self.dir_b.mkdir()
+
+    def spawns(self):
+        if not self.marker.exists():
+            return 0
+        return len(self.marker.read_text().strip().splitlines())
+
+    def test_blocked_system_paths_rejected_without_spawning(self):
+        server = AdapterProcess(env_extra=self.env)
+        try:
+            stdio_call(server, "initialize", {"protocolVersion": "2025-11-25"})
+            for bad_source in ("/proc/cpuinfo.jpg", "/sys/kernel.jpg",
+                               "/dev/null.jpg"):
+                response = server.call("neuriplo_run", {
+                    "type": "yolo", "source": bad_source,
+                    "weights": str(self.weights)}, request_id="blocked")
+                self.assertEqual(response["error"]["code"], -32602)
+                self.assertIn("blocked", response["error"]["message"])
+            response = server.call("neuriplo_run", {
+                "type": "yolo", "source": str(self.image),
+                "weights": "/proc/cpuinfo"}, request_id="blocked-w")
+            self.assertEqual(response["error"]["code"], -32602)
+            response = server.call("neuriplo_run", {
+                "type": "yolo", "source": str(self.image),
+                "weights": str(self.weights), "workdir": "/proc"}, request_id="blocked-wd")
+            self.assertEqual(response["error"]["code"], -32602)
+            self.assertEqual(self.spawns(), 0)
+        finally:
+            server.close()
+
+    def test_symlink_to_blocked_location_rejected(self):
+        link = self.dir_a / "evil.jpg"
+        try:
+            os.symlink("/proc/cpuinfo", link)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        server = AdapterProcess(env_extra=self.env)
+        try:
+            stdio_call(server, "initialize", {"protocolVersion": "2025-11-25"})
+            response = server.call("neuriplo_run", {
+                "type": "yolo", "source": str(link),
+                "weights": str(self.weights)}, request_id="symlink")
+            self.assertEqual(response["error"]["code"], -32602)
+            self.assertIn("blocked", response["error"]["message"])
+            self.assertEqual(self.spawns(), 0)
+        finally:
+            server.close()
+
+    def test_retention_prunes_oldest_siblings(self):
+        # Three stale run dirs with increasing mtimes.
+        old_dirs = []
+        base = time.time() - 1000.0
+        for i in range(3):
+            stale = Path(tempfile.mkdtemp(prefix="neuriplo-mcp-", dir=str(self.dir_b)))
+            old_dirs.append(stale)
+            os.utime(stale, (base + i, base + i))
+        env = dict(self.env)
+        env["NEURIPLO_MCP_MAX_RUN_DIRS"] = "2"
+        server = AdapterProcess(env_extra=env)
+        try:
+            stdio_call(server, "initialize", {"protocolVersion": "2025-11-25"})
+            response = server.call("neuriplo_run", {
+                "type": "yolo", "source": str(self.image),
+                "weights": str(self.weights), "workdir": str(self.dir_b)}, request_id="4")
+            payload = json.loads(response["result"]["content"][0]["text"])
+            self.assertEqual(payload["exit_code"], 0)
+            remaining = [p for p in self.dir_b.glob("neuriplo-mcp-*") if p.is_dir()]
+            self.assertLessEqual(len(remaining), 2)
+            self.assertIn(Path(payload["run_dir"]), remaining)
+            # Newest stale survivor: the youngest pre-existing dir.
+            self.assertIn(old_dirs[-1], remaining)
+        finally:
+            server.close()
+
+    def test_invocation_log_records_run_and_capabilities(self):
+        log_file = Path(self.temporary.name) / "invocations.jsonl"
+        env = dict(self.env)
+        env["NEURIPLO_MCP_LOG_FILE"] = str(log_file)
+        server = AdapterProcess(env_extra=env)
+        try:
+            stdio_call(server, "initialize", {"protocolVersion": "2025-11-25"})
+            server.call("neuriplo_capabilities", {}, request_id="c1")
+            server.call("neuriplo_run", {
+                "type": "yolo", "source": str(self.image),
+                "weights": str(self.weights)}, request_id="r1")
+            lines = log_file.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            first = json.loads(lines[0])
+            second = json.loads(lines[1])
+            self.assertEqual(first["tool"], "neuriplo_capabilities")
+            self.assertTrue(first["ok"])
+            self.assertEqual(second["tool"], "neuriplo_run")
+            self.assertTrue(second["ok"])
+            self.assertEqual(second["exit_code"], 0)
+            self.assertIn("run_dir", second)
+            self.assertIn("latency_ms", second)
+        finally:
+            server.close()
 
 
 if __name__ == "__main__":
